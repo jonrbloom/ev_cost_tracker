@@ -25,7 +25,6 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.start import async_at_started
-from homeassistant.helpers.typing import StateType
 
 from .const import (
     CONF_ACCUM_EV_ENERGY_SENSOR,
@@ -108,9 +107,6 @@ SLAVE_SENSORS: tuple[SlaveSensorEntityDescription, ...] = (
     SlaveSensorEntityDescription(
         key=CONF_EV_IMPORT_ENERGY_SENSOR,
         name="EV Import Energy",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        state_class=SensorStateClass.TOTAL,
         input_sensor="",
     ),
 )
@@ -130,17 +126,24 @@ async def async_setup_entry(
         [EVCostSensor(hass, config_entry, CONF_EV_CHARGE_COST_SENSOR, "EV Charge Cost")]
     )
 
-    # The Slaved sensors
+    # The Slaved sensors to expose the internally calculated energy components
     async_add_entities(
-        # The main EVCostSensor
-        # This exposes the total EV Cost, and also pushes the breakdown costs
-        # and intermediate values to the individual child sensors
-        [SlaveSensor(hass, config_entry, description) for description in SLAVE_SENSORS]
+        [
+            SlaveSensor(
+                hass,
+                config_entry,
+                description,
+                device_class=SensorDeviceClass.ENERGY,
+                native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                state_class=SensorStateClass.TOTAL,
+            )
+            for description in SLAVE_SENSORS
+        ]
     )
 
 
 class SlaveSensor(SensorEntity):
-    """Sensor measuring non-ev component of ImportEnergy.
+    """Sensor measuring one component of ImportEnergy.
 
     Aligned Energy Sensors record the accumulated energy for a sensor
     starting from the first time its config_entry is loaded. All such
@@ -155,6 +158,10 @@ class SlaveSensor(SensorEntity):
         hass: HomeAssistant,
         config_entry: EVCostTrackerConfigEntry,
         description: SlaveSensorEntityDescription,
+        device_class: SensorDeviceClass | None,
+        state_class: SensorStateClass | None,
+        native_unit_of_measurement: str | None,
+        display_precision: Any | int | None,
     ) -> None:
         """Initialize the slave sensor."""
 
@@ -164,10 +171,10 @@ class SlaveSensor(SensorEntity):
 
         self._config_entry = config_entry
 
-        self._attr_device_class = description.device_class
-        self._attr_state_class = description.state_class
-        self._attr_native_unit_of_measurement = description.native_unit_of_measurement
-        self._attr_suggested_display_precision = 2
+        self._attr_device_class = device_class
+        self._attr_state_class = state_class
+        self._attr_native_unit_of_measurement = native_unit_of_measurement
+        self._attr_suggested_display_precision = display_precision
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, config_entry.entry_id)},
@@ -188,99 +195,92 @@ class SlaveSensor(SensorEntity):
         master_id = self._config_entry.runtime_data.master_id
         if master_id is not None:
             master_state = self.hass.states.get(master_id)
-            return master_state.state != STATE_UNAVAILABLE
+            if master_state is not None:
+                return master_state.state != STATE_UNAVAILABLE
 
         # Master not added yet
         return False
+
+
+def energy_as_dictentry(energy: Decimal | None) -> dict[str, str] | None:
+    """Return a dict representation of an energy value."""
+    if energy is None:
+        result = None
+    elif isinstance(energy, Decimal):
+        result = {
+            "__type": str(type(energy)),
+            "decimal_str": str(energy),
+        }
+    else:
+        raise TypeError(
+            "{DOMAIN.energy_as_dictentry()}: Unsupported input type {type(energy)}"
+        )
+
+    return result
+
+
+def energy_from_dictentry(value: dict[str, Any] | None) -> Decimal | None:
+    """Return an energy value from a dict representation."""
+    result = value
+    try:
+        if value is None:
+            return None
+
+        type_ = value["__type"]
+        if type_ == "<class 'decimal.Decimal'>":
+            result = Decimal(value["decimal_str"])
+        else:
+            raise ValueError(
+                "{DOMAIN.state_from_dict()}: Unsupported value type {type_}"
+            )
+    except TypeError, KeyError, DecimalInvalidOperation:
+        # value couldn't be converted
+        return None
+
+    return result
+
+
+class InputEnergySensorState:
+    """Runtime state for one input sensor."""
+
+    def to_restore_state(self) -> dict[str, str]:
+        """Return a dict representation of the restoreable state."""
+
+        return {
+            "last_state": energy_as_dictentry(self.last_state),
+            "accum_state": energy_as_dictentry(self.accum_state),
+        }
+
+    @classmethod
+    def from_restore_state(cls, restored: dict[str, Any]) -> None:
+        """Load state from a restored dictionary."""
+
+        last_state = energy_from_dictentry(restored["last_state"])
+        accum_state = energy_from_dictentry(restored["accum_state"])
+
+        return cls(entity_id=None, last_state=last_state, accum_statte=accum_state)
+
+    def __init__(self, last_state: Decimal | None, accum_state: Decimal) -> None:
+        """Initialize an InputEnergyState."""
+        self.last_state: Decimal | None = last_state
+        self.accum_state: Decimal = accum_state
 
 
 @dataclass
 class EVCostSensorExtraStoredData(SensorExtraStoredData):
     """Object to hold extra stored data for an AlignedEnergySensor."""
 
-    # Last detected energy values from the input sensors
-    last_input_raw_states: dict[str, Decimal | None]
-
-    # Accumulated energy values from the input sensors
-    last_input_accum_states: dict[str, Decimal | None]
-
-    @classmethod
-    def state_as_dictentry(cls, state: StateType | Decimal | dict[str, Any]) -> Any:
-        """Return a dict representation of the sensor data."""
-        if isinstance(state, str | int | float | None):  # StateType
-            result = state
-        elif isinstance(state, Decimal):
-            result = {
-                "__type": str(type(state)),
-                "decimal_str": str(state),
-            }
-        elif isinstance(state, dict):
-            # State is a dictionary, keyed by str
-            # Create a nested dict result, recursively
-            result = {}
-            for k, v in state.items():
-                result[k] = cls.state_as_dictentry(v)
-        else:
-            raise TypeError(
-                "{DOMAIN.state_as_dict()}: Unsupported input type {type(state)}"
-            )
-
-        return result
-
-    @classmethod
-    def state_from_dict(
-        cls, value: str | dict[str, Any]
-    ) -> StateType | Decimal | dict[str, Any]:
-        """Return the state from a dict representation."""
-        try:
-            result = value
-            if isinstance(value, dict):
-                if "__type" in value:
-                    type_ = value["__type"]
-                    if type_ == "<class 'decimal.Decimal'>":
-                        result = Decimal(value["decimal_str"])
-                    else:
-                        raise ValueError(
-                            "{DOMAIN.state_from_dict()}: Unsupported value type {type_}"
-                        )
-                else:
-                    result = {}
-                    for k, v in value.items():
-                        result[k] = cls.state_from_dict(v)
-        except TypeError:
-            # value is not a dict
-            pass
-        except KeyError:
-            # value is a dict, but does not have all values
-            return None
-        except DecimalInvalidOperation:
-            # value couldn't be returned from decimal_str
-            return None
-
-        return result
-
-    @classmethod
-    def state_from_restored(
-        cls, restored: dict[str, Any], key: str
-    ) -> StateType | Decimal | dict[str, Any]:
-        """Return the state from selected element of restored data."""
-        try:
-            return cls.state_from_dict(restored[key])
-        except KeyError, TypeError:
-            # restored is not a dict, or does not have our values
-            return None
+    input_energy_sensors: dict[str, InputEnergySensorState]
 
     @override
     def as_dict(self) -> dict[str, Any]:
         """Return a dict representation of the utility sensor data."""
         data = super().as_dict()
 
-        data["last_input_raw_states"] = self.state_as_dictentry(
-            self.last_input_raw_states
-        )
-        data["last_input_accum_states"] = self.state_as_dictentry(
-            self.last_input_accum_states
-        )
+        data["input_energy_sensors"] = {}
+        for k, v in self.input_energy_sensors.items():
+            state = v.to_restore_state()
+            data["input_energy_sensors"][k] = state
 
         return data
 
@@ -295,18 +295,14 @@ class EVCostSensorExtraStoredData(SensorExtraStoredData):
             return None
 
         # Get our extra state
-        last_input_raw_states = cls.state_from_restored(
-            restored, "last_input_raw_states"
-        )
-        last_input_accum_states = cls.state_from_restored(
-            restored, "last_input_accum_states"
+        input_energy_sensors = InputEnergySensorState.from_restore_state(
+            restored["input_energy_sensors"]
         )
 
         return cls(
             native_value=extra.native_value,
             native_unit_of_measurement=extra.native_unit_of_measurement,
-            last_input_raw_states=last_input_raw_states,
-            last_input_accum_states=last_input_accum_states,
+            input_energy_sensors=input_energy_sensors,
         )
 
 
@@ -321,6 +317,11 @@ class EVCostSensor(RestoreSensor):
 
     _attr_has_entity_name = True
     _attr_should_poll = False
+    _input_energy_sensor_keys: list[str] = [
+        CONF_IMPORT_ENERGY_SENSOR,
+        CONF_SOLAR_ENERGY_SENSOR,
+        CONF_EV_ENERGY_SENSOR,
+    ]
 
     def __init__(
         self,
@@ -337,17 +338,13 @@ class EVCostSensor(RestoreSensor):
         self._config_entry = config_entry
 
         # Initialise all of the energy input sensor state
-        self._input_sensor_ids = {}
-        self._input_last_raw_states = {}
-        self._input_accum_states = {}
-        for key in [
-            CONF_IMPORT_ENERGY_SENSOR,
-            CONF_SOLAR_ENERGY_SENSOR,
-            CONF_EV_ENERGY_SENSOR,
-        ]:
-            self._input_sensor_ids[key] = self._config_entry.data[key]
-            self._input_last_raw_states[key] = None
-            self._input_accum_states[key] = 0
+        self._stored_energy_sensor_states: dict[str, InputEnergySensorState] = {}
+        self._input_energy_sensor_ids: dict[str, str] = {}
+        for key in self._input_energy_sensor_keys:
+            self._input_energy_sensor_ids[key] = config_entry.data[key]
+            self._stored_energy_sensor_states[key] = InputEnergySensorState(
+                last_state=None, accum_state=Decimal(0)
+            )
 
         # Our entity doesn't exist yet
         self._config_entry.runtime_data.master_id = None
@@ -357,12 +354,12 @@ class EVCostSensor(RestoreSensor):
             self._config_entry.runtime_data.slaved_state[slave.key] = Decimal(0)
 
         self._attr_available = False
-        self._attr_native_value = 0
+        self._attr_native_value = Decimal(0)
 
         self._attr_device_class = SensorDeviceClass.ENERGY
         self._attr_state_class = SensorStateClass.TOTAL
         self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
-        self._attr_suggested_display_precision = 2
+        self._attr_suggested_display_precision = 3
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, config_entry.entry_id)},
@@ -380,7 +377,7 @@ class EVCostSensor(RestoreSensor):
             return None
 
     def _input_entity_id_to_key(self, entity_id: str) -> str | None:
-        keys = [k for k, v in self._input_sensor_ids.items() if v == entity_id]
+        keys = [k for k, v in self._input_energy_sensor_ids.items() if v == entity_id]
         if len(keys) == 1:
             return keys[0]
         return None
@@ -418,7 +415,7 @@ class EVCostSensor(RestoreSensor):
 
         change = 0
         if new_state.state != STATE_UNAVAILABLE:
-            if self._input_last_raw_states[entity_key] is None:
+            if self._stored_energy_sensor_states[entity_key].last_state is None:
                 # No previous value. Change is 0, and new-value becomes the
                 # starting point
                 change = 0
@@ -429,10 +426,13 @@ class EVCostSensor(RestoreSensor):
             else:
                 # Assumed to be TOTAL, meaning falling values are treated
                 # as reducing the total energy
-                change = new_state_val - self._input_last_raw_states[entity_key]
+                change = (
+                    new_state_val
+                    - self._stored_energy_sensor_states[entity_key].last_state
+                )
 
-        self._input_last_raw_states[entity_key] = new_state_val
-        self._input_accum_states[entity_key] += change
+        self._stored_energy_sensor_states[entity_key].last_state = new_state_val
+        self._stored_energy_sensor_states[entity_key].accum_state += change
 
         self._update_value(write_state=True)
 
@@ -440,7 +440,7 @@ class EVCostSensor(RestoreSensor):
     def async_subscribe_to_input_events(self, event) -> None:
         """Subscribe to Input Sensor Events."""
 
-        collectees = self._input_sensor_ids.values()
+        collectees = self._input_energy_sensor_ids.values()
 
         _LOGGER.debug(
             "<%s> collecting %s from input sensors <%s>",
@@ -458,20 +458,22 @@ class EVCostSensor(RestoreSensor):
     def _all_inputs_avail(self) -> bool:
         """Return sensor availability from input sensor states."""
 
-        for key, entity_id in self._input_sensor_ids.items():
-            source_state = self.hass.states.get(entity_id)
+        for sensor_key, sensor_id in self._input_energy_sensor_ids.items():
+            source_state = self.hass.states.get(sensor_id)
             if source_state is None or source_state.state == STATE_UNAVAILABLE:
                 return False
 
+            stored_state = self._stored_energy_sensor_states[sensor_key]
+
             # Initialise any undefined raw input states from the source sensor
-            if self._input_last_raw_states[key] is None:
-                self._input_last_raw_states[key] = self._validate_state(source_state)
+            if stored_state.last_state is None:
+                stored_state.last_state = self._validate_state(source_state)
 
                 # If still None, treat like unavailable
                 # We never store a change from valid state to None, so this
                 # only occurs while we are waiting for the input state to
                 # become valid for the first time
-                if self._input_last_raw_states[key] is None:
+                if stored_state.last_state is None:
                     return False
         return True
 
@@ -484,9 +486,15 @@ class EVCostSensor(RestoreSensor):
 
             slaved_state = self._config_entry.runtime_data.slaved_state
 
-            import_total = self._input_accum_states[CONF_IMPORT_ENERGY_SENSOR]
-            ev_total = self._input_accum_states[CONF_EV_ENERGY_SENSOR]
-            solar_total = self._input_accum_states[CONF_SOLAR_ENERGY_SENSOR]
+            import_total = self._stored_energy_sensor_states[
+                CONF_IMPORT_ENERGY_SENSOR
+            ].accum_state
+            ev_total = self._stored_energy_sensor_states[
+                CONF_EV_ENERGY_SENSOR
+            ].accum_state
+            solar_total = self._stored_energy_sensor_states[
+                CONF_SOLAR_ENERGY_SENSOR
+            ].accum_state
 
             # import_total is the total energy consumed from the Grid
             # ev_total is the total energy consumption for EV charging
@@ -539,8 +547,7 @@ class EVCostSensor(RestoreSensor):
             self._attr_native_unit_of_measurement = (
                 last_sensor_data.native_unit_of_measurement
             )
-            self._input_last_raw_states = last_sensor_data.last_input_raw_states
-            self._input_accum_states = last_sensor_data.last_input_accum_states
+            self._stored_energy_sensor_states = last_sensor_data.input_energy_sensors
 
             self._update_value(write_state=False)
 
@@ -564,8 +571,7 @@ class EVCostSensor(RestoreSensor):
         return EVCostSensorExtraStoredData(
             self.native_value,
             self.native_unit_of_measurement,
-            self._input_last_raw_states,
-            self._input_accum_states,
+            self._stored_energy_sensor_states,
         )
 
     @override

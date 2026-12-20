@@ -5,7 +5,7 @@ from typing import Any, override
 
 import probatio
 
-from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN, SensorDeviceClass
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
@@ -30,13 +30,19 @@ STEP_USER_DATA_SCHEMA = probatio.Schema(
     {
         probatio.Required(CONF_NAME): selector.TextSelector(),
         probatio.Required(CONF_IMPORT_ENERGY_SENSOR): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain=SENSOR_DOMAIN),
+            selector.EntitySelectorConfig(
+                domain=SENSOR_DOMAIN, device_class=SensorDeviceClass.ENERGY
+            )
         ),
         probatio.Required(CONF_SOLAR_ENERGY_SENSOR): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain=SENSOR_DOMAIN),
+            selector.EntitySelectorConfig(
+                domain=SENSOR_DOMAIN, device_class=SensorDeviceClass.ENERGY
+            )
         ),
         probatio.Required(CONF_EV_ENERGY_SENSOR): selector.EntitySelector(
-            selector.EntitySelectorConfig(domain=SENSOR_DOMAIN),
+            selector.EntitySelectorConfig(
+                domain=SENSOR_DOMAIN, device_class=SensorDeviceClass.ENERGY
+            )
         ),
     }
 )
