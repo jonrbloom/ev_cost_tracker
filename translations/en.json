@@ -1,0 +1,27 @@
+{
+    "config": {
+        "abort": {
+            "already_configured": "Device is already configured"
+        },
+        "error": {
+            "unknown": "Unexpected error"
+        },
+        "step": {
+            "user": {
+                "data": {
+                    "name":                 "Name",
+                    "import_energy":        "Imported Energy Sensor",
+                    "solar_gen_energy":     "Solar Energy Sensor",
+                    "ev_charge_energy":     "EV Charger Energy Sensor"
+                },
+                "data_description": {
+                    "import_energy":        "Energy Sensor Entity measuring Grid Energy Imported",
+                    "solar_gen_energy":     "Energy Sensor Entity measuring Solar Energy Generation",
+                    "ev_charge_energy":     "Energy Sensor Entity measuring EV Charger Energy Consumption"
+                },
+                "description": "Create a sensor which tracks the energy used, and cost, to charge an EV",
+                "title": "Create Multi Utility Meter"
+            }
+        }
+    }
+}
