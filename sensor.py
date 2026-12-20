@@ -2,11 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import (
-    Decimal,
-    DecimalException,
-    InvalidOperation as DecimalInvalidOperation,
-)
+from decimal import Decimal, DecimalException
 import logging
 from typing import Any, Self, override
 
@@ -40,27 +36,46 @@ from .const import (
     CONF_SOLAR_ENERGY_SENSOR,
     DOMAIN,
 )
-from .types import EVCostTrackerConfigEntry
+from .types import EVCostTrackerConfigEntry, InputEnergySensorState
 
 _LOGGER = logging.getLogger(__name__)
 
 
-SLAVE_SENSORS: tuple[SensorEntityDescription, ...] = (
-    SensorEntityDescription(
-        key=CONF_ACCUM_IMPORT_ENERGY_SENSOR, name="Accum Import Energy"
+@dataclass(frozen=True, kw_only=True)
+class SlaveSensorEntityDescription(SensorEntityDescription):
+    """EntityDescription for sensors slaved off the main sensor."""
+
+    source_sensor: str | None = None
+
+
+SLAVE_SENSORS: tuple[SlaveSensorEntityDescription, ...] = (
+    SlaveSensorEntityDescription(
+        key=CONF_ACCUM_IMPORT_ENERGY_SENSOR,
+        name="Accum Import Energy",
+        source_sensor=CONF_IMPORT_ENERGY_SENSOR,
     ),
-    SensorEntityDescription(
-        key=CONF_ACCUM_SOLAR_ENERGY_SENSOR, name="Accum Solar Energy"
+    SlaveSensorEntityDescription(
+        key=CONF_ACCUM_SOLAR_ENERGY_SENSOR,
+        name="Accum Solar Energy",
+        source_sensor=CONF_SOLAR_ENERGY_SENSOR,
     ),
-    SensorEntityDescription(key=CONF_ACCUM_EV_ENERGY_SENSOR, name="Accum EV Energy"),
-    SensorEntityDescription(
+    SlaveSensorEntityDescription(
+        key=CONF_ACCUM_EV_ENERGY_SENSOR,
+        name="Accum EV Energy",
+        source_sensor=CONF_EV_ENERGY_SENSOR,
+    ),
+    SlaveSensorEntityDescription(
         key=CONF_NONEV_SOLAR_ENERGY_SENSOR, name="Non-EV Solar Energy"
     ),
-    SensorEntityDescription(key=CONF_EV_SOLAR_ENERGY_SENSOR, name="EV Solar Energy"),
-    SensorEntityDescription(
+    SlaveSensorEntityDescription(
+        key=CONF_EV_SOLAR_ENERGY_SENSOR, name="EV Solar Energy"
+    ),
+    SlaveSensorEntityDescription(
         key=CONF_NONEV_IMPORT_ENERGY_SENSOR, name="Non-EV Import Energy"
     ),
-    SensorEntityDescription(key=CONF_EV_IMPORT_ENERGY_SENSOR, name="EV Import Energy"),
+    SlaveSensorEntityDescription(
+        key=CONF_EV_IMPORT_ENERGY_SENSOR, name="EV Import Energy"
+    ),
 )
 
 
@@ -121,8 +136,11 @@ class SlaveSensor(SensorEntity):
         self._key = description.key
         self._attr_unique_id = f"{config_entry.unique_id}-{description.key}"
         self._attr_name = description.name
+        self._source_sensor = description.source_sensor
 
+        # A few refs to reduce typing
         self._config_entry = config_entry
+        self._config_runtime_data = config_entry.runtime_data
 
         self._attr_device_class = device_class
         self._attr_state_class = state_class
@@ -135,17 +153,32 @@ class SlaveSensor(SensorEntity):
         )
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return any addition attributes for the sensor."""
+
+        # Slaved sensors driven by an external input sensor
+        # reveal the last recorded input value
+        extra_attrs = {}
+        if self._source_sensor in self._config_runtime_data.stored_energy_sensor_states:
+            stored_state = self._config_runtime_data.stored_energy_sensor_states[
+                self._source_sensor
+            ]
+            if stored_state is not None:
+                extra_attrs["last_value"] = str(stored_state.last_state)
+        return extra_attrs
+
+    @property
     @override
     def native_value(self) -> float | int | Decimal:
         """Return the value from the main sensor."""
 
-        return self._config_entry.runtime_data.slaved_state[self._key]
+        return self._config_runtime_data.slaved_state[self._key]
 
     @property
     @override
     def available(self) -> bool:
         """Return the availability from the main sensor."""
-        master_id = self._config_entry.runtime_data.master_id
+        master_id = self._config_runtime_data.master_id
         if master_id is not None:
             master_state = self.hass.states.get(master_id)
             if master_state is not None:
@@ -153,70 +186,6 @@ class SlaveSensor(SensorEntity):
 
         # Master not added yet
         return False
-
-
-def energy_as_dictentry(energy: Decimal | None) -> dict[str, str] | None:
-    """Return a dict representation of an energy value."""
-    if energy is None:
-        result = None
-    elif isinstance(energy, Decimal):
-        result = {
-            "__type": str(type(energy)),
-            "decimal_str": str(energy),
-        }
-    else:
-        raise TypeError(
-            "{DOMAIN.energy_as_dictentry()}: Unsupported input type {type(energy)}"
-        )
-
-    return result
-
-
-def energy_from_dictentry(value: dict[str, Any] | None) -> Decimal | None:
-    """Return an energy value from a dict representation."""
-    result = value
-    try:
-        if value is None:
-            return None
-
-        type_ = value["__type"]
-        if type_ == "<class 'decimal.Decimal'>":
-            result = Decimal(value["decimal_str"])
-        else:
-            raise ValueError(
-                "{DOMAIN.state_from_dict()}: Unsupported value type {type_}"
-            )
-    except TypeError, KeyError, DecimalInvalidOperation:
-        # value couldn't be converted
-        return None
-
-    return result
-
-
-class InputEnergySensorState:
-    """Runtime state for one input sensor."""
-
-    def to_restore_state(self) -> dict[str, str]:
-        """Return a dict representation of the restoreable state."""
-
-        return {
-            "last_state": energy_as_dictentry(self.last_state),
-            "accum_state": energy_as_dictentry(self.accum_state),
-        }
-
-    @classmethod
-    def from_restore_state(cls, restored: dict[str, Any]) -> None:
-        """Load state from a restored dictionary."""
-
-        last_state = energy_from_dictentry(restored["last_state"])
-        accum_state = energy_from_dictentry(restored["accum_state"])
-
-        return cls(last_state=last_state, accum_state=accum_state)
-
-    def __init__(self, last_state: Decimal | None, accum_state: Decimal) -> None:
-        """Initialize an InputEnergyState."""
-        self.last_state: Decimal | None = last_state
-        self.accum_state: Decimal = accum_state
 
 
 @dataclass
@@ -288,23 +257,24 @@ class EVCostSensor(RestoreSensor):
         self._attr_unique_id = f"{config_entry.unique_id}-{id}"
         self._attr_name = name
 
+        # A few refs to reduce typing
         self._config_entry = config_entry
+        self._config_runtime_data = config_entry.runtime_data
 
-        # Initialise all of the energy input sensor state
-        self._stored_energy_sensor_states: dict[str, InputEnergySensorState] = {}
+        # Initialise the input energy sensor state
         self._input_energy_sensor_ids: dict[str, str] = {}
         for key in self._input_energy_sensor_keys:
             self._input_energy_sensor_ids[key] = config_entry.data[key]
-            self._stored_energy_sensor_states[key] = InputEnergySensorState(
-                last_state=None, accum_state=Decimal(0)
+            self._config_runtime_data.stored_energy_sensor_states[key] = (
+                InputEnergySensorState(last_state=None, accum_state=Decimal(0))
             )
 
         # Our entity doesn't exist yet
-        self._config_entry.runtime_data.master_id = None
+        self._config_runtime_data.master_id = None
 
         # Initialize the slaved state values
         for slave in SLAVE_SENSORS:
-            self._config_entry.runtime_data.slaved_state[slave.key] = Decimal(0)
+            self._config_runtime_data.slaved_state[slave.key] = Decimal(0)
 
         self._attr_available = False
         self._attr_native_value = Decimal(0)
@@ -368,7 +338,12 @@ class EVCostSensor(RestoreSensor):
 
         change = 0
         if new_state.state != STATE_UNAVAILABLE:
-            if self._stored_energy_sensor_states[entity_key].last_state is None:
+            if (
+                self._config_runtime_data.stored_energy_sensor_states[
+                    entity_key
+                ].last_state
+                is None
+            ):
                 # No previous value. Change is 0, and new-value becomes the
                 # starting point
                 change = 0
@@ -381,11 +356,17 @@ class EVCostSensor(RestoreSensor):
                 # as reducing the total energy
                 change = (
                     new_state_val
-                    - self._stored_energy_sensor_states[entity_key].last_state
+                    - self._config_runtime_data.stored_energy_sensor_states[
+                        entity_key
+                    ].last_state
                 )
 
-        self._stored_energy_sensor_states[entity_key].last_state = new_state_val
-        self._stored_energy_sensor_states[entity_key].accum_state += change
+        self._config_runtime_data.stored_energy_sensor_states[
+            entity_key
+        ].last_state = new_state_val
+        self._config_runtime_data.stored_energy_sensor_states[
+            entity_key
+        ].accum_state += change
 
         self._update_value(write_state=True)
 
@@ -416,7 +397,9 @@ class EVCostSensor(RestoreSensor):
             if source_state is None or source_state.state == STATE_UNAVAILABLE:
                 return False
 
-            stored_state = self._stored_energy_sensor_states[sensor_key]
+            stored_state = self._config_runtime_data.stored_energy_sensor_states[
+                sensor_key
+            ]
 
             # Initialise any undefined raw input states from the source sensor
             if stored_state.last_state is None:
@@ -437,15 +420,17 @@ class EVCostSensor(RestoreSensor):
         if self._all_inputs_avail():
             self._attr_available = True
 
-            slaved_state = self._config_entry.runtime_data.slaved_state
+            slaved_state = self._config_runtime_data.slaved_state
 
-            import_total = self._stored_energy_sensor_states[
+            import_total = self._config_runtime_data.stored_energy_sensor_states[
                 CONF_IMPORT_ENERGY_SENSOR
             ].accum_state
-            ev_total = self._stored_energy_sensor_states[
+
+            ev_total = self._config_runtime_data.stored_energy_sensor_states[
                 CONF_EV_ENERGY_SENSOR
             ].accum_state
-            solar_total = self._stored_energy_sensor_states[
+
+            solar_total = self._config_runtime_data.stored_energy_sensor_states[
                 CONF_SOLAR_ENERGY_SENSOR
             ].accum_state
 
@@ -486,7 +471,7 @@ class EVCostSensor(RestoreSensor):
         """Run when entity is added to hass."""
 
         # Our entity exists now
-        self._config_entry.runtime_data.master_id = self.entity_id
+        self._config_runtime_data.master_id = self.entity_id
 
         # We need to subscribe to input sensors changes only once HA has started
         self.async_on_remove(
@@ -500,7 +485,9 @@ class EVCostSensor(RestoreSensor):
             self._attr_native_unit_of_measurement = (
                 last_sensor_data.native_unit_of_measurement
             )
-            self._stored_energy_sensor_states = last_sensor_data.input_energy_sensors
+            self._config_runtime_data.stored_energy_sensor_states = (
+                last_sensor_data.input_energy_sensors
+            )
 
             self._update_value(write_state=False)
 
@@ -524,7 +511,7 @@ class EVCostSensor(RestoreSensor):
         return EVCostSensorExtraStoredData(
             self.native_value,
             self.native_unit_of_measurement,
-            self._stored_energy_sensor_states,
+            self._config_runtime_data.stored_energy_sensor_states,
         )
 
     @override
