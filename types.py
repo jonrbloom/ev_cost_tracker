@@ -2,17 +2,17 @@
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation as DecimalInvalidOperation
+from typing import Self
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.typing import Any
 
 
-# Shared runtime_data state for a tracked energy sensor
-class InputEnergySensorState:
-    """Runtime state for one input sensor."""
+class RestoreableEnergySensorState:
+    """Base class for storing only the restoreable InputEnergySensorState."""
 
     @staticmethod
-    def energy_as_dictentry(energy: Decimal | None) -> dict[str, str] | None:
+    def __energy_as_dictentry(energy: Decimal | None) -> dict[str, str] | None:
         """Return a dict representation of an energy value."""
         if energy is None:
             result = None
@@ -23,13 +23,13 @@ class InputEnergySensorState:
             }
         else:
             raise TypeError(
-                "{DOMAIN.energy_as_dictentry()}: Unsupported input type {type(energy)}"
+                "{DOMAIN.__energy_as_dictentry()}: Unsupported input type {type(energy)}"
             )
 
         return result
 
     @staticmethod
-    def energy_from_dictentry(value: dict[str, Any] | None) -> Decimal | None:
+    def __energy_from_dictentry(value: dict[str, Any] | None) -> Decimal | None:
         """Return an energy value from a dict representation."""
         result = value
         try:
@@ -53,23 +53,40 @@ class InputEnergySensorState:
         """Return a dict representation of the restoreable state."""
 
         return {
-            "last_state": self.energy_as_dictentry(self.last_state),
-            "accum_state": self.energy_as_dictentry(self.accum_state),
+            "last_state": self.__energy_as_dictentry(self.last_state),
+            "accum_state": self.__energy_as_dictentry(self.accum_state),
         }
 
     @classmethod
-    def from_restore_state(cls, restored: dict[str, Any]) -> None:
-        """Load state from a restored dictionary."""
+    def from_restore_state(cls, restored: dict[str, Any]) -> Self:
+        """Initialise new instance from a restored dictionary."""
 
-        last_state = cls.energy_from_dictentry(restored["last_state"])
-        accum_state = cls.energy_from_dictentry(restored["accum_state"])
+        new = cls()
+        new.last_state = cls.__energy_from_dictentry(restored["last_state"])
+        new.accum_state = cls.__energy_from_dictentry(restored["accum_state"])
 
-        return cls(last_state=last_state, accum_state=accum_state)
+        return new
 
-    def __init__(self, last_state: Decimal | None, accum_state: Decimal) -> None:
+    def load_restore_state(self, restore_sensor: RestoreableEnergySensorState) -> None:
+        """Load state from a restored instance."""
+        self.last_state = restore_sensor.__dict__.update(restore_sensor.__dict__)
+
+    def __init__(
+        self, last_state: Decimal | None = None, accum_state: Decimal | None = None
+    ) -> None:
         """Initialize an InputEnergyState."""
         self.last_state: Decimal | None = last_state
         self.accum_state: Decimal = accum_state
+
+
+# Shared runtime_data state for a tracked energy sensor
+class InputEnergySensorState(RestoreableEnergySensorState):
+    """Runtime state for one input sensor."""
+
+    def __init__(self, last_state: Decimal | None, accum_state: Decimal) -> None:
+        """Initialize an InputEnergyState."""
+
+        super().__init__(last_state=last_state, accum_state=accum_state)
 
 
 @dataclass
@@ -83,6 +100,13 @@ class EVCostTrackerState:
 
     # Values for the slaved sensors
     slaved_state: dict[str, str]
+
+    def load_restored_sensor_states(
+        self, restored_sensors: dict[str, RestoreableEnergySensorState]
+    ) -> None:
+        """Update restoreable sensor_state from new instance."""
+        for k, v in restored_sensors.items():
+            self.stored_energy_sensor_states[k].load_restore_state(v)
 
 
 type EVCostTrackerConfigEntry = ConfigEntry[EVCostTrackerState]

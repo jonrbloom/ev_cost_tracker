@@ -36,7 +36,11 @@ from .const import (
     CONF_SOLAR_ENERGY_SENSOR,
     DOMAIN,
 )
-from .types import EVCostTrackerConfigEntry, InputEnergySensorState
+from .types import (
+    EVCostTrackerConfigEntry,
+    InputEnergySensorState,
+    RestoreableEnergySensorState,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -194,7 +198,7 @@ class SlaveSensor(SensorEntity):
 class EVCostSensorExtraStoredData(SensorExtraStoredData):
     """Object to hold extra stored data for an AlignedEnergySensor."""
 
-    input_energy_sensors: dict[str, InputEnergySensorState]
+    input_energy_sensors: dict[str, RestoreableEnergySensorState]
 
     @override
     def as_dict(self) -> dict[str, Any]:
@@ -221,7 +225,7 @@ class EVCostSensorExtraStoredData(SensorExtraStoredData):
         # Get our extra state
         input_energy_sensors = {}
         for k, v in restored["input_energy_sensors"].items():
-            input_energy_sensors[k] = InputEnergySensorState.from_restore_state(v)
+            input_energy_sensors[k] = RestoreableEnergySensorState.from_restore_state(v)
 
         return cls(
             native_value=extra.native_value,
@@ -470,7 +474,7 @@ class EVCostSensor(RestoreSensor):
                 last_sensor_data.native_unit_of_measurement
             )
 
-            self._config_runtime_data.stored_energy_sensor_states = (
+            self._config_runtime_data.load_restored_sensor_states(
                 last_sensor_data.input_energy_sensors
             )
 
