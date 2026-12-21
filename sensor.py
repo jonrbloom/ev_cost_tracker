@@ -153,16 +153,18 @@ class SlaveSensor(SensorEntity):
         )
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return any addition attributes for the sensor."""
+    def _energy_states(self) -> dict[str, InputEnergySensorState]:
+        return self._config_runtime_data.stored_energy_sensor_states
 
-        # Slaved sensors driven by an external input sensor
-        # reveal the last recorded input value
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return any additional attributes for the sensor."""
+
+        # Slaved sensors driven by an external input sensor  reveal the
+        # last recorded input value
         extra_attrs = {}
-        if self._source_sensor in self._config_runtime_data.stored_energy_sensor_states:
-            stored_state = self._config_runtime_data.stored_energy_sensor_states[
-                self._source_sensor
-            ]
+        if self._source_sensor in self._energy_states:
+            stored_state = self._energy_states[self._source_sensor]
             if stored_state is not None:
                 extra_attrs["last_value"] = str(stored_state.last_state)
         return extra_attrs
@@ -291,6 +293,10 @@ class EVCostSensor(RestoreSensor):
 
         self._cancel_collecting = None
 
+    @property
+    def _energy_states(self) -> dict[str, InputEnergySensorState]:
+        return self._config_runtime_data.stored_energy_sensor_states
+
     @staticmethod
     def _validate_state(state: State | None) -> Decimal | None:
         """Parse the state as a Decimal if available."""
@@ -338,12 +344,7 @@ class EVCostSensor(RestoreSensor):
 
         change = 0
         if new_state.state != STATE_UNAVAILABLE:
-            if (
-                self._config_runtime_data.stored_energy_sensor_states[
-                    entity_key
-                ].last_state
-                is None
-            ):
+            if self._energy_states[entity_key].last_state is None:
                 # No previous value. Change is 0, and new-value becomes the
                 # starting point
                 change = 0
@@ -354,19 +355,10 @@ class EVCostSensor(RestoreSensor):
             else:
                 # Assumed to be TOTAL, meaning falling values are treated
                 # as reducing the total energy
-                change = (
-                    new_state_val
-                    - self._config_runtime_data.stored_energy_sensor_states[
-                        entity_key
-                    ].last_state
-                )
+                change = new_state_val - self._energy_states[entity_key].last_state
 
-        self._config_runtime_data.stored_energy_sensor_states[
-            entity_key
-        ].last_state = new_state_val
-        self._config_runtime_data.stored_energy_sensor_states[
-            entity_key
-        ].accum_state += change
+        self._energy_states[entity_key].last_state = new_state_val
+        self._energy_states[entity_key].accum_state += change
 
         self._update_value(write_state=True)
 
@@ -397,9 +389,7 @@ class EVCostSensor(RestoreSensor):
             if source_state is None or source_state.state == STATE_UNAVAILABLE:
                 return False
 
-            stored_state = self._config_runtime_data.stored_energy_sensor_states[
-                sensor_key
-            ]
+            stored_state = self._energy_states[sensor_key]
 
             # Initialise any undefined raw input states from the source sensor
             if stored_state.last_state is None:
@@ -422,17 +412,11 @@ class EVCostSensor(RestoreSensor):
 
             slaved_state = self._config_runtime_data.slaved_state
 
-            import_total = self._config_runtime_data.stored_energy_sensor_states[
-                CONF_IMPORT_ENERGY_SENSOR
-            ].accum_state
+            import_total = self._energy_states[CONF_IMPORT_ENERGY_SENSOR].accum_state
 
-            ev_total = self._config_runtime_data.stored_energy_sensor_states[
-                CONF_EV_ENERGY_SENSOR
-            ].accum_state
+            ev_total = self._energy_states[CONF_EV_ENERGY_SENSOR].accum_state
 
-            solar_total = self._config_runtime_data.stored_energy_sensor_states[
-                CONF_SOLAR_ENERGY_SENSOR
-            ].accum_state
+            solar_total = self._energy_states[CONF_SOLAR_ENERGY_SENSOR].accum_state
 
             # import_total is the total energy consumed from the Grid
             # ev_total is the total energy consumption for EV charging
@@ -485,6 +469,7 @@ class EVCostSensor(RestoreSensor):
             self._attr_native_unit_of_measurement = (
                 last_sensor_data.native_unit_of_measurement
             )
+
             self._config_runtime_data.stored_energy_sensor_states = (
                 last_sensor_data.input_energy_sensors
             )
@@ -511,7 +496,7 @@ class EVCostSensor(RestoreSensor):
         return EVCostSensorExtraStoredData(
             self.native_value,
             self.native_unit_of_measurement,
-            self._config_runtime_data.stored_energy_sensor_states,
+            self._energy_states,
         )
 
     @override
