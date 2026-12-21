@@ -28,13 +28,13 @@ async def async_setup_entry(
 
     entity_registry = er.async_get(hass)
 
-    config_entry.runtime_data = EVCostTrackerState(None, {}, {})
+    config_entry.runtime_data = EVCostTrackerState()
 
     import_sensor: str = config_entry.data[CONF_IMPORT_ENERGY_SENSOR]
     solar_gen_sensor: str = config_entry.data[CONF_SOLAR_ENERGY_SENSOR]
     ev_charge_energy_sensor: str = config_entry.data[CONF_EV_ENERGY_SENSOR]
 
-    for e in [import_sensor, solar_gen_sensor, ev_charge_energy_sensor]:
+    for e in (import_sensor, solar_gen_sensor, ev_charge_energy_sensor):
         try:
             er.async_validate_entity_id(entity_registry, e)
         except probatio.Invalid:
