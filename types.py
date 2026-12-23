@@ -29,8 +29,24 @@ class RestoreableEnergySensorState:
         return result
 
     @staticmethod
-    def __energy_from_dictentry(value: dict[str, Any] | None) -> Decimal | None:
-        """Return an energy value from a dict representation."""
+    def __energy_from_dictentry(
+        restored: dict[str, Any] | None,
+        key: str,
+        init_to_zero: bool = False
+    ) -> Decimal | None:
+        """Return a Decimal energy value from a dict representation.
+
+        Args:
+            restored:       Dictionary containing keyed state
+            key:            Key to required dict entry
+            init_to_zero:   True to init missing entries to Decimal(0)
+                            False to init missing entries to None
+        """
+        try:
+            value = restored[key]
+        except KeyError:
+            return Decimal(0) if init_to_zero else None
+
         result = value
         try:
             if value is None:
@@ -41,7 +57,7 @@ class RestoreableEnergySensorState:
                 result = Decimal(value["decimal_str"])
             else:
                 raise ValueError(
-                    "{DOMAIN.state_from_dict()}: Unsupported value type {type_}"
+                    "{DOMAIN._energy_from_dict()}: Unsupported value type {type_}"
                 )
         except TypeError, KeyError, DecimalInvalidOperation:
             # value couldn't be converted
@@ -49,27 +65,62 @@ class RestoreableEnergySensorState:
 
         return result
 
-    def to_restore_state(self) -> dict[str, str]:
-        """Return a dict representation of the restoreable state."""
+    @classmethod
+    def __build_energy_state(cls,
+                             state: dict[str, Any],
+                             key: str,
+                             value: Decimal | None
+    ) -> None:
+        """Insert a non-None energy state into the dictionary.
 
-        return {
-            "last_state": self.__energy_as_dictentry(self.last_state),
-            "accum_state": self.__energy_as_dictentry(self.accum_state),
-        }
+        If the value is None, it is not inserted
+        """
+        save_state = cls.__energy_as_dictentry(value)
+        if save_state is not None:
+            state[key] = save_state
+
+    def to_restore_state(self) -> dict[str, Any]:
+        """Return a dict representation of the restoreable state.
+
+        State that is None is not inserted
+        """
+
+        state: dict[str, Any] = {}
+        self.__build_energy_state(state, "source_last_state", self.source_last_state)
+        self.__build_energy_state(state, "accum_state", self.accum_state)
+        self.__build_energy_state(
+            state, "source_baseline_state", self.source_baseline_state
+        )
+
+        return state
 
     @classmethod
     def from_restore_state(cls, restored: dict[str, Any]) -> Self:
         """Initialise new instance from a restored dictionary."""
 
         new = cls()
-        new.last_state = cls.__energy_from_dictentry(restored["last_state"])
-        new.accum_state = cls.__energy_from_dictentry(restored["accum_state"])
+        new.source_baseline_state = cls.__energy_from_dictentry(
+            restored, "last_baseline_state", init_to_zero=True
+        )
+
+        new.source_last_state = cls.__energy_from_dictentry(
+            restored, "source_last_state"
+        )
+        new.accum_state = cls.__energy_from_dictentry(
+            restored, "accum_state", init_to_zero=True)
 
         return new
 
+    __slots__ = ['_is_restoreable', 'accum_state', 'source_baseline_state', 'source_last_state']
+
     def load_restore_state(self, restore_sensor: RestoreableEnergySensorState) -> None:
-        """Load state from a restored instance."""
-        self.last_state = restore_sensor.__dict__.update(restore_sensor.__dict__)
+        """Load state from a restored instance.
+
+        Note that state is restored even if is_restoreable is False.
+        """
+        self.accum_state = restore_sensor.accum_state
+        self.source_baseline_state = restore_sensor.source_baseline_state
+        self.source_last_state = restore_sensor.source_last_state
 
     @property
     def is_restoreable(self) -> bool:
@@ -79,41 +130,61 @@ class RestoreableEnergySensorState:
     def __init__(
         self,
         restoreable: bool = True,
-        last_state: Decimal | None = None,
+        source_last_state: Decimal | None = None,
         accum_state: Decimal | None = None,
+        source_baseline_state: Decimal | None = None,
     ) -> None:
         """Initialize an InputEnergyState."""
 
+        # Not all potentially restoreable instances are actually saved
         self._is_restoreable = restoreable
-        self.last_state: Decimal | None = last_state
-        self.accum_state: Decimal = accum_state
+
+        # The last value seen from the input sensor
+        self.source_last_state: Decimal | None = source_last_state
+
+        # The committed, accumulated values from all previous periods
+        self.accum_state: Decimal | None = accum_state
+
+        # The starting value for the current measurement period
+        self.source_baseline_state: Decimal | None = source_baseline_state
 
 
 # Shared runtime_data state for a tracked energy sensor
 class InputEnergySensorState(RestoreableEnergySensorState):
     """Runtime state for one input sensor."""
 
+    __slots__ = ['_source_sensor_id', 'current_state', 'source_avail']
+
     def __init__(
         self,
-        last_state: Decimal | None,
-        accum_state: Decimal,
         source_sensor_id: str | None,
+        source_last_state: Decimal | None = None,
+        accum_state: Decimal = Decimal(0),
+        source_baseline_state: Decimal | None = None,
+        current_state: Decimal | None = None,
     ) -> None:
         """Initialize an InputEnergyState."""
 
         # 'Potentially' Restoreable state first
         # Only sensors backed by an input sensor are acvtually restorable
         restoreable: bool = source_sensor_id is not None
-        super().__init__(restoreable, last_state=last_state, accum_state=accum_state)
+        super().__init__(
+            restoreable,
+            source_last_state=source_last_state,
+            accum_state=accum_state,
+            source_baseline_state=source_baseline_state,
+        )
 
         # Non-restoreable state
         self._source_sensor_id = source_sensor_id
+        self.current_state = current_state
+        self.source_avail = False
 
     @property
     def source_sensor_id(self) -> str | None:
-        """Returns the entity_id of the associated input sensor, if any.
+        """Read-only: entity_id of the associated input sensor, if any.
 
-        Return None if this is not a tied to n input sensor.
+        None if this is not a tied to an input sensor.
         """
         return self._source_sensor_id
 

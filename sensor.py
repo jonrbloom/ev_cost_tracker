@@ -165,11 +165,21 @@ class SlaveSensor(SensorEntity):
         """Return any additional attributes for the sensor."""
 
         # Slaved sensors driven by an external input sensor reveal the
-        # last recorded input value
+        # source entity_id and last recorded input value
         extra_attrs = {}
         stored_state = self._energy_states[self._key]
         if stored_state is not None and stored_state.source_sensor_id is not None:
-            extra_attrs["source_last_value_seen"] = str(stored_state.last_state)
+            extra_attrs["source_entity_id"] = stored_state.source_sensor_id
+            if stored_state.source_baseline_state is not None:
+                extra_attrs["source_baseline_value"] = str(
+                    stored_state.source_baseline_state
+                )
+            if stored_state.source_last_state is not None:
+                extra_attrs["source_last_value_seen"] = str(
+                    stored_state.source_last_state
+                )
+            if stored_state.accum_state is not None:
+                extra_attrs["periodic_accum_value"] = str(stored_state.accum_state)
         return extra_attrs
 
     @property
@@ -177,7 +187,7 @@ class SlaveSensor(SensorEntity):
     def native_value(self) -> float | int | Decimal:
         """Return the value from the stored state."""
         stored_state = self._energy_states[self._key]
-        return stored_state.accum_state
+        return stored_state.current_state
 
     @property
     @override
@@ -281,11 +291,7 @@ class EVCostSensor(RestoreSensor):
             self._config_runtime_data.source_sensor_ids[slave.key] = source_id
 
             self._config_runtime_data.stored_energy_sensor_states[slave.key] = (
-                InputEnergySensorState(
-                    last_state=None,
-                    accum_state=Decimal(0),
-                    source_sensor_id=source_id,
-                )
+                InputEnergySensorState(source_sensor_id=source_id)
             )
 
         # Our entity doesn't exist yet
@@ -323,7 +329,7 @@ class EVCostSensor(RestoreSensor):
         }
 
     def _source_entityid_to_slavekey(self, entity_id: str) -> str | None:
-        """Return the stored sensor key corresponding to input sensor with 'entity_id'.
+        """Return the slaved sensor key tracking to input sensor with 'entity_id'.
 
         Returns None if the entity_id does not match one of the input energy sensors.
 
@@ -340,10 +346,91 @@ class EVCostSensor(RestoreSensor):
     @staticmethod
     def _validate_state(state: State | None) -> Decimal | None:
         """Parse the state as a Decimal if available."""
+        if state is None or state.state is None:
+            return None
+        if state.state == STATE_UNAVAILABLE:
+            return state.state
+
         try:
             return Decimal(state.state)
         except DecimalException:
             return None
+
+    def _calc_source_current_state(self, slave_key: str) -> State | None:
+        baseline = self._energy_states[slave_key].source_baseline_state
+        last = self._energy_states[slave_key].source_last_state
+        accum = self._energy_states[slave_key].accum_state
+
+        return  accum + (last - baseline)
+
+    def _load_input_energy_state(self, slave_key: str,  new_state: State | None) -> None:
+        if new_state is None:
+            return
+
+        new_state_val = self._validate_state(new_state)
+
+        # Ignore the value until it/unless it becomes valid and known
+        # If we've already computed a value, it will persist
+        if (new_state_val is None) or (new_state.state == STATE_UNKNOWN):
+            # No change
+            return
+
+        # If the input sensor changes to unavailable, save that and leave
+        # the stored state unchanged
+        if new_state.state == STATE_UNAVAILABLE:
+            # Nothing more to track if the input sensor is unavailable
+            self._energy_states[slave_key].source_avail = False
+            self._attr_available = False
+            self.async_write_ha_state()
+            return
+
+        # Source sensor is available. Process its new state
+        # Note that we need all sensors to be available to mark our
+        # own sensors available
+        self._energy_states[slave_key].source_avail = True
+
+        new_state_attributes: Mapping[str, Any] = new_state.attributes or {}
+
+        source_state_class = new_state_attributes.get(
+            SensorEntityCapabilityAttribute.STATE_CLASS
+        )
+
+        baseline = self._energy_states[slave_key].source_baseline_state
+        last = self._energy_states[slave_key].source_last_state
+        accum = self._energy_states[slave_key].accum_state
+        if self._energy_states[slave_key].source_last_state is None:
+            # No previous value, so start tracking from here
+            # Change is 0, and new-value becomes the initial baseline (starting point)
+            baseline = new_state_val
+        elif source_state_class == SensorStateClass.TOTAL_INCREASING:
+            # Falling value indicates the source was reset to 0 and any new
+            # value is referenced from there
+            if new_state_val < last:
+                # Commit calculated current interval value
+                # New interval starts back at 0
+                current = self._calc_source_current_state(slave_key)
+                accum = current
+                baseline = Decimal(0)
+            # else: just continue measuring from the current baseline
+        else:
+            # Assumed to be TOTAL, meaning falling values are treated
+            # as reducing the total energy. In this case we don't 'accumulate' at all
+            # the live value is computed from baseline and last
+            # baseline will have been set the first time the source goes non-None and
+            # persists indefinitely
+            pass
+
+        self._energy_states[slave_key].source_last_state = new_state_val
+        self._energy_states[slave_key].accum_state = accum
+        self._energy_states[slave_key].source_baseline_state = baseline
+
+        # Calculate new current_state from updated values
+        self._energy_states[slave_key].current_state = self._calc_source_current_state(slave_key)
+
+        if self._all_inputs_avail():
+            self._attr_available = True
+
+            self._update_value()
 
     @callback
     def async_input_changed(self, event: EventStateChangedData) -> None:
@@ -360,41 +447,7 @@ class EVCostSensor(RestoreSensor):
             return
 
         new_state = event.data["new_state"]
-
-        if new_state is None:
-            return
-
-        new_state_attributes: Mapping[str, Any] = new_state.attributes or {}
-
-        source_state_class = new_state_attributes.get(
-            SensorEntityCapabilityAttribute.STATE_CLASS
-        )
-
-        new_state_val = self._validate_state(new_state)
-        if (new_state_val is None) or (new_state.state == STATE_UNKNOWN):
-            # Ignore the value until it/unless it becomes valid
-            # If we've already computed a value, it will persist
-            return
-
-        change = 0
-        if new_state.state != STATE_UNAVAILABLE:
-            if self._energy_states[slave_key].last_state is None:
-                # No previous value. Change is 0, and new-value becomes the
-                # starting point
-                change = 0
-            elif source_state_class == SensorStateClass.TOTAL_INCREASING:
-                # Falling value indicates the source was reset to 0 and any new
-                # value is referenced from there
-                change = new_state_val
-            else:
-                # Assumed to be TOTAL, meaning falling values are treated
-                # as reducing the total energy
-                change = new_state_val - self._energy_states[slave_key].last_state
-
-        self._energy_states[slave_key].last_state = new_state_val
-        self._energy_states[slave_key].accum_state += change
-
-        self._update_value(write_state=True)
+        self._load_input_energy_state(slave_key, new_state)
 
     @callback
     def async_subscribe_to_input_events(self, event) -> None:
@@ -415,77 +468,69 @@ class EVCostSensor(RestoreSensor):
 
         _LOGGER.debug("<%s> event subscription successful", self.name)
 
+    # Initialize the source trackers directly from the external sensor states
+    # This accelerates the startup of the sensor by not waiting for the first
+    # change to occur on each sensor
+    def _init_source_state(self) -> None:
+        """Initialize tracked source energy states directly from the external sensors.
+
+        This accelerates the startup of the sensor by not waiting for the first
+        change to occur on each sensor.
+        """
+        for sensor_id in self._source_sensor_ids.values():
+            source_state = self.hass.states.get(sensor_id)
+
+            slave_key = self._source_entityid_to_slavekey(sensor_id)
+            self._load_input_energy_state(slave_key, source_state)
+
     def _all_inputs_avail(self) -> bool:
         """Return sensor availability from input sensor states."""
 
-        for sensor_key, sensor_id in self._source_sensor_ids.items():
-            source_state = self.hass.states.get(sensor_id)
-            if source_state is None or source_state.state == STATE_UNAVAILABLE:
+        for sensor_id in self._source_sensor_ids.values():
+            slave_key = self._source_entityid_to_slavekey(sensor_id)
+            if not self._energy_states[slave_key].source_avail:
                 return False
-
-            stored_state = self._energy_states[sensor_key]
-
-            # Initialise any undefined raw input states from the source sensor
-            if stored_state.last_state is None:
-                stored_state.last_state = self._validate_state(source_state)
-
-                # If still None, treat like unavailable
-                # We never store a change from valid state to None, so this
-                # only occurs while we are waiting for the input state to
-                # become valid for the first time
-                if stored_state.last_state is None:
-                    return False
         return True
 
-    def _update_value(self, write_state: bool = False) -> None:
+    def _update_value(self) -> None:
         """Recalculate the cost from the latest input data."""
 
-        # Update internal calculations only when all inputs are available
-        if self._all_inputs_avail():
-            self._attr_available = True
+        import_total = self._energy_states[
+            CONF_ACCUM_IMPORT_ENERGY_SENSOR
+        ].current_state
 
-            import_total = self._energy_states[
-                CONF_ACCUM_IMPORT_ENERGY_SENSOR
-            ].accum_state
+        ev_total = self._energy_states[CONF_ACCUM_EV_ENERGY_SENSOR].current_state
 
-            ev_total = self._energy_states[CONF_ACCUM_EV_ENERGY_SENSOR].accum_state
+        solar_total = self._energy_states[
+            CONF_ACCUM_SOLAR_ENERGY_SENSOR
+        ].current_state
 
-            solar_total = self._energy_states[
-                CONF_ACCUM_SOLAR_ENERGY_SENSOR
-            ].accum_state
+        # import_total is the total energy consumed from the Grid
+        # ev_total is the total energy consumption for EV charging
+        # solar_total is the total energy being provided by Solar
 
-            # import_total is the total energy consumed from the Grid
-            # ev_total is the total energy consumption for EV charging
-            # solar_total is the total energy being provided by Solar
+        # We assume that all the EV charging energy comes from the grid first
+        # any remaining EV energy is attributed to solar
+        ev_solar = max(0, ev_total - import_total)
 
-            # We assume that all the EV charging energy comes from the grid first
-            # any remaining EV energy is attributed to solar
-            ev_solar = max(0, ev_total - import_total)
+        # Therefore the non-solar component of ev_total must be imported
+        ev_import = max(0, ev_total - ev_solar)
 
-            # Therefore the non-solar component of ev_total must be imported
-            ev_import = max(0, ev_total - ev_solar)
+        # Any solar left over from charging is non-ev energy
+        nonev_solar = max(0, solar_total - ev_solar)
 
-            # Any solar left over from charging is non-ev energy
-            nonev_solar = max(0, solar_total - ev_solar)
+        # Finally, any imported energy left over from charging is non-ev
+        nonev_import = max(0, import_total - ev_import)
 
-            # Finally, any imported energy left over from charging is non-ev
-            nonev_import = max(0, import_total - ev_import)
+        self._attr_native_value = nonev_import + (nonev_solar * 0)
 
-            self._attr_native_value = nonev_import + (nonev_solar * 0)
+        self._energy_states[CONF_NONEV_SOLAR_ENERGY_SENSOR].current_state = nonev_solar
+        self._energy_states[CONF_EV_SOLAR_ENERGY_SENSOR].current_state = ev_solar
+        self._energy_states[CONF_NONEV_IMPORT_ENERGY_SENSOR].current_state = nonev_import
+        self._energy_states[CONF_EV_IMPORT_ENERGY_SENSOR].current_state = ev_import
 
-            self._energy_states[
-                CONF_NONEV_SOLAR_ENERGY_SENSOR
-            ].accum_state = nonev_solar
-            self._energy_states[CONF_EV_SOLAR_ENERGY_SENSOR].accum_state = ev_solar
-            self._energy_states[
-                CONF_NONEV_IMPORT_ENERGY_SENSOR
-            ].accum_state = nonev_import
-            self._energy_states[CONF_EV_IMPORT_ENERGY_SENSOR].accum_state = ev_import
-        else:
-            self._attr_available = False
+        self.async_write_ha_state()
 
-        if write_state:
-            self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         """Run when entity is added to hass."""
@@ -510,7 +555,8 @@ class EVCostSensor(RestoreSensor):
                 last_sensor_data.input_energy_sensors
             )
 
-            self._update_value(write_state=False)
+        # Load any input sensor state that is already available
+        self._init_source_state()
 
     @override
     async def async_will_remove_from_hass(self) -> None:
