@@ -156,6 +156,26 @@ class SlaveSensor(SensorEntity):
             entry_type=DeviceEntryType.SERVICE,
         )
 
+    async def async_added_to_hass(self) -> None:
+        """Run when entity is added to hass."""
+
+        self._energy_states[self._key].slave_subscribe_update(self._async_slave_updated)
+
+    @callback
+    def _async_slave_updated(self):
+        """Update the value from the stored state."""
+
+        self._attr_available = False
+        master_id = self._config_runtime_data.master_id
+        if master_id is not None:
+            master_state = self.hass.states.get(master_id)
+            if master_state is not None:
+                if master_state.state != STATE_UNAVAILABLE:
+                    self._attr_available = True
+                    stored_state = self._energy_states[self._key]
+                    self._attr_native_value = stored_state.current_state
+                    self.async_write_ha_state()
+
     @property
     def _energy_states(self) -> dict[str, InputEnergySensorState]:
         return self._config_runtime_data.stored_energy_sensor_states
@@ -181,26 +201,6 @@ class SlaveSensor(SensorEntity):
             if stored_state.accum_state is not None:
                 extra_attrs["periodic_accum_value"] = str(stored_state.accum_state)
         return extra_attrs
-
-    @property
-    @override
-    def native_value(self) -> float | int | Decimal:
-        """Return the value from the stored state."""
-        stored_state = self._energy_states[self._key]
-        return stored_state.current_state
-
-    @property
-    @override
-    def available(self) -> bool:
-        """Return the availability from the main sensor."""
-        master_id = self._config_runtime_data.master_id
-        if master_id is not None:
-            master_state = self.hass.states.get(master_id)
-            if master_state is not None:
-                return master_state.state != STATE_UNAVAILABLE
-
-        # Master not added yet
-        return False
 
 
 @dataclass
@@ -343,19 +343,6 @@ class EVCostSensor(RestoreSensor):
             return keys[0]
         return None
 
-    @staticmethod
-    def _validate_state(state: State | None) -> Decimal | None:
-        """Parse the state as a Decimal if available."""
-        if state is None or state.state is None:
-            return None
-        if state.state == STATE_UNAVAILABLE:
-            return state.state
-
-        try:
-            return Decimal(state.state)
-        except DecimalException:
-            return None
-
     def _calc_source_current_state(self, slave_key: str) -> State | None:
         baseline = self._energy_states[slave_key].source_baseline_state
         last = self._energy_states[slave_key].source_last_state
@@ -367,12 +354,14 @@ class EVCostSensor(RestoreSensor):
         if new_state is None:
             return
 
-        new_state_val = self._validate_state(new_state)
-
         # Ignore the value until it/unless it becomes valid and known
         # If we've already computed a value, it will persist
-        if (new_state_val is None) or (new_state.state == STATE_UNKNOWN):
-            # No change
+        if new_state is None or new_state.state is None or new_state.state == STATE_UNKNOWN:
+            return
+
+        try:
+            new_state_val = Decimal(new_state.state)
+        except DecimalException:
             return
 
         # If the input sensor changes to unavailable, save that and leave
@@ -415,7 +404,7 @@ class EVCostSensor(RestoreSensor):
         else:
             # Assumed to be TOTAL, meaning falling values are treated
             # as reducing the total energy. In this case we don't 'accumulate' at all
-            # the live value is computed from baseline and last
+            # The live value is computed from baseline and last
             # baseline will have been set the first time the source goes non-None and
             # persists indefinitely
             pass
@@ -427,10 +416,7 @@ class EVCostSensor(RestoreSensor):
         # Calculate new current_state from updated values
         self._energy_states[slave_key].current_state = self._calc_source_current_state(slave_key)
 
-        if self._all_inputs_avail():
-            self._attr_available = True
-
-            self._update_value()
+        self._update_value()
 
     @callback
     def async_input_changed(self, event: EventStateChangedData) -> None:
@@ -495,15 +481,14 @@ class EVCostSensor(RestoreSensor):
     def _update_value(self) -> None:
         """Recalculate the cost from the latest input data."""
 
-        import_total = self._energy_states[
-            CONF_ACCUM_IMPORT_ENERGY_SENSOR
-        ].current_state
+        if not self._all_inputs_avail():
+            return
 
+        self._attr_available = True
+
+        import_total = self._energy_states[CONF_ACCUM_IMPORT_ENERGY_SENSOR].current_state
         ev_total = self._energy_states[CONF_ACCUM_EV_ENERGY_SENSOR].current_state
-
-        solar_total = self._energy_states[
-            CONF_ACCUM_SOLAR_ENERGY_SENSOR
-        ].current_state
+        solar_total = self._energy_states[CONF_ACCUM_SOLAR_ENERGY_SENSOR].current_state
 
         # import_total is the total energy consumed from the Grid
         # ev_total is the total energy consumption for EV charging
@@ -530,6 +515,9 @@ class EVCostSensor(RestoreSensor):
         self._energy_states[CONF_EV_IMPORT_ENERGY_SENSOR].current_state = ev_import
 
         self.async_write_ha_state()
+
+        for slave in SLAVE_SENSORS:
+            self._energy_states[slave.key].notify_update()
 
 
     async def async_added_to_hass(self) -> None:

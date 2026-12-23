@@ -1,5 +1,6 @@
 """Runtime state for the EV Cost Tracker integration."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation as DecimalInvalidOperation
 from typing import Self
@@ -153,7 +154,12 @@ class RestoreableEnergySensorState:
 class InputEnergySensorState(RestoreableEnergySensorState):
     """Runtime state for one input sensor."""
 
-    __slots__ = ['_source_sensor_id', 'current_state', 'source_avail']
+    __slots__ = [
+        '_source_sensor_id',
+        '_update_subscribers',
+        'current_state',
+        'source_avail'
+    ]
 
     def __init__(
         self,
@@ -179,6 +185,7 @@ class InputEnergySensorState(RestoreableEnergySensorState):
         self._source_sensor_id = source_sensor_id
         self.current_state = current_state
         self.source_avail = False
+        self._update_subscribers: list[Callable[[], Any]] = []
 
     @property
     def source_sensor_id(self) -> str | None:
@@ -188,6 +195,15 @@ class InputEnergySensorState(RestoreableEnergySensorState):
         """
         return self._source_sensor_id
 
+    def slave_subscribe_update(self,
+                               action: Callable[[], None]):
+        """Register callback to receive update notifications."""
+        self._update_subscribers.append(action)
+
+    def notify_update(self):
+        """Call all registered notify callbacks."""
+        for cb in self._update_subscribers:
+            cb()
 
 @dataclass
 class EVCostTrackerState:
