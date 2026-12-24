@@ -15,7 +15,12 @@ from homeassistant.components.sensor import (
     SensorExtraStoredData,
     SensorStateClass,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfEnergy
+from homeassistant.const import (
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+    UnitOfEnergy,
+)
 from homeassistant.core import EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -56,16 +61,19 @@ SLAVE_SENSORS: tuple[SlaveSensorEntityDescription, ...] = (
     SlaveSensorEntityDescription(
         key=CONF_ACCUM_IMPORT_ENERGY_SENSOR,
         name="Accum Import Energy",
-        source_sensor=CONF_IMPORT_ENERGY_SENSOR,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        source_sensor=CONF_IMPORT_ENERGY_SENSOR
     ),
     SlaveSensorEntityDescription(
         key=CONF_ACCUM_SOLAR_ENERGY_SENSOR,
         name="Accum Solar Energy",
+        entity_category=EntityCategory.DIAGNOSTIC,
         source_sensor=CONF_SOLAR_ENERGY_SENSOR,
     ),
     SlaveSensorEntityDescription(
         key=CONF_ACCUM_EV_ENERGY_SENSOR,
         name="Accum EV Energy",
+        entity_category=EntityCategory.DIAGNOSTIC,
         source_sensor=CONF_EV_ENERGY_SENSOR,
     ),
     SlaveSensorEntityDescription(
@@ -133,7 +141,7 @@ class SlaveSensor(SensorEntity):
         device_class: SensorDeviceClass | None,
         state_class: SensorStateClass | None,
         native_unit_of_measurement: str | None,
-        display_precision: Any | int | None,
+        display_precision: Any | int | None
     ) -> None:
         """Initialize the slave sensor."""
 
@@ -146,6 +154,7 @@ class SlaveSensor(SensorEntity):
         self._config_entry = config_entry
         self._config_runtime_data = config_entry.runtime_data
 
+        self._attr_entity_category = description.entity_category
         self._attr_device_class = device_class
         self._attr_state_class = state_class
         self._attr_native_unit_of_measurement = native_unit_of_measurement
